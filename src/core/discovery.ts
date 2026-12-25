@@ -18,8 +18,21 @@ import { decodeMessage, encodeMessage, pingMessage, DEFAULT_PORT } from "./trans
  * lightweight equivalent that works on Windows, macOS, and Linux.
  */
 
-/** Common consumer-router subnets (probed last-to-first octet is host). */
-export const LAN_SUBNETS = ["192.168.0", "192.168.1", "10.0.0"] as const;
+/** Common consumer-router and mobile-hotspot /24 subnets. */
+export const LAN_SUBNETS = [
+  "192.168.0",
+  "192.168.1",
+  "10.0.0",
+  "192.168.43",  // Android hotspot
+  "192.168.137", // Windows mobile hotspot
+  "172.20.10",   // iOS personal hotspot
+] as const;
+
+/** Extract a /24 prefix (e.g. "10.159.80") from an IPv4 server URL. */
+export function subnetOfUrl(rawUrl: string): string | null {
+  const m = rawUrl.match(/(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}/);
+  return m ? m[1] : null;
+}
 
 /** The URL to probe for a local server. */
 export function localCandidates(port: number): string[] {
@@ -34,13 +47,17 @@ function hostsInSubnet(subnet: string): string[] {
 }
 
 /** All LAN hosts the scan will probe (host octets only, no URL). */
-export function lanHosts(): string[] {
-  return LAN_SUBNETS.flatMap((subnet) => hostsInSubnet(subnet));
+export function lanHosts(preferredSubnets: readonly string[] = []): string[] {
+  const ordered = [...new Set([...preferredSubnets, ...LAN_SUBNETS])];
+  return ordered.flatMap((subnet) => hostsInSubnet(subnet));
 }
 
 /** Full base URLs for the LAN scan. */
-export function lanCandidates(port: number): string[] {
-  return lanHosts().map((host) => `http://${host}:${port}`);
+export function lanCandidates(
+  port: number,
+  preferredSubnets: readonly string[] = []
+): string[] {
+  return lanHosts(preferredSubnets).map((host) => `http://${host}:${port}`);
 }
 
 /**
@@ -69,10 +86,11 @@ export function obsidianProbe(
   }) => Promise<{ status: number; text: string; arrayBuffer: ArrayBuffer }>
 ): ServerProbe {
   return async (baseUrl, timeoutMs) => {
+    const cleanBase = baseUrl.trim().replace(/\/+$/, "");
     try {
       const resp = await Promise.race([
         requestUrlFn({
-          url: `${baseUrl}/rpc`,
+          url: `${cleanBase}/rpc`,
           method: "POST",
           contentType: "application/json",
           body: encodeMessage(pingMessage()),
@@ -103,6 +121,10 @@ export interface DiscoveryOptions {
   budgetMs?: number;
   /** LAN scan on/off (off for a same-device-only deployment). */
   includeLan?: boolean;
+  /** Known server URLs (e.g. previously saved address) tried before discovery. */
+  preferredUrls?: readonly string[];
+  /** Extra /24 subnets (e.g. from a previously saved IP) scanned first. */
+  preferredSubnets?: readonly string[];
   /** How many LAN hosts are probed concurrently. */
   concurrency?: number;
   /** Fired after each LAN batch with (tried, total). */
@@ -114,7 +136,7 @@ export interface DiscoveryOutcome {
   /** Base URL (http://host:port) when found. */
   url?: string;
   /** Where the server was found. */
-  phase: "localhost" | "lan";
+  phase: "saved" | "localhost" | "lan";
 }
 
 export async function discoverServer(
@@ -122,19 +144,28 @@ export async function discoverServer(
 ): Promise<DiscoveryOutcome> {
   const port = opts.port ?? DEFAULT_PORT;
   const timeoutMs = opts.probeTimeoutMs ?? 600;
-  const deadline = Date.now() + (opts.budgetMs ?? 9000);
+  const deadline = Date.now() + (opts.budgetMs ?? 20000);
   const concurrency = opts.concurrency ?? 32;
 
-  // 1. Same device first.
+  // 0. Try any previously known URL(s) first (instant hit when IP didn't change).
+  for (const raw of opts.preferredUrls ?? []) {
+    const base = raw.trim().replace(/\/+$/, "");
+    if (!base) continue;
+    if (await opts.probe(base, timeoutMs)) {
+      return { found: true, url: base, phase: "saved" };
+    }
+  }
+
+  // 1. Same device next.
   for (const base of localCandidates(port)) {
     if (await opts.probe(base, timeoutMs)) {
       return { found: true, url: base, phase: "localhost" };
     }
   }
 
-  // 2. Bounded LAN scan of common subnets.
+  // 2. Bounded LAN scan (preferred subnets first, then common home/hotspot subnets).
   if (opts.includeLan === false) return { found: false, phase: "lan" };
-  const queue = lanCandidates(port);
+  const queue = lanCandidates(port, opts.preferredSubnets ?? []);
   const total = queue.length;
   let tried = 0;
   while (queue.length > 0 && Date.now() < deadline) {

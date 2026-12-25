@@ -6,6 +6,7 @@ import {
   lanHosts,
   localCandidates,
   obsidianProbe,
+  subnetOfUrl,
   type ServerProbe,
 } from "../src/core/discovery";
 import { encodeMessage } from "../src/core/transport";
@@ -95,6 +96,46 @@ describe("discoverServer", () => {
     const out = await discoverServer({ probe, includeLan: false });
     expect(out.found).toBe(false);
     expect(calls.length).toBe(2);
+  });
+
+  it("tries preferredUrls before localhost and LAN", async () => {
+    const { probe, calls } = scriptedProbe(["http://10.159.80.140:42042"]);
+    const out = await discoverServer({
+      probe,
+      preferredUrls: ["http://10.159.80.140:42042"],
+    });
+    expect(out).toEqual({
+      found: true,
+      url: "http://10.159.80.140:42042",
+      phase: "saved",
+    });
+    expect(calls).toEqual(["http://10.159.80.140:42042"]);
+  });
+
+  it("scans preferredSubnets before default LAN subnets", async () => {
+    const { probe, calls } = scriptedProbe(["http://10.159.80.140:42042"]);
+    const out = await discoverServer({
+      probe,
+      preferredSubnets: [subnetOfUrl("http://10.159.80.12:42042")!],
+    });
+    expect(out).toEqual({
+      found: true,
+      url: "http://10.159.80.140:42042",
+      phase: "lan",
+    });
+    expect(calls.some((c) => c.startsWith("http://192.168.0."))).toBe(false);
+  });
+
+  it("extracts /24 subnet prefixes from IPv4 URLs", () => {
+    expect(subnetOfUrl("http://10.159.80.140:42042")).toBe("10.159.80");
+    expect(subnetOfUrl("192.168.43.5:42042")).toBe("192.168.43");
+    expect(subnetOfUrl("http://localhost:42042")).toBeNull();
+  });
+
+  it("includes common hotspot subnets in LAN_SUBNETS", () => {
+    expect(LAN_SUBNETS).toContain("192.168.43");
+    expect(LAN_SUBNETS).toContain("192.168.137");
+    expect(LAN_SUBNETS).toContain("172.20.10");
   });
 });
 
