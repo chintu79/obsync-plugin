@@ -1,5 +1,6 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ObsyncPlugin from "../../main";
+import type { DeviceRole } from "../../main";
 import { SyncEngine } from "../core/engine";
 import { HttpServerHandle } from "../core/transport";
 import { listAllSnapshots, restoreSnapshot } from "../core/versioning";
@@ -31,10 +32,28 @@ export class ObsyncSettingsTab extends PluginSettingTab {
       cls: "obsync-muted",
     });
 
-    if (this.plugin.isMobile()) {
+    if (!this.plugin.isMobile()) {
+      new Setting(containerEl)
+        .setName("Role")
+        .setDesc(
+          "Server hosts your vault on this machine (authoritative for deletions). Client connects to another desktop's server over the LAN (additive-only)."
+        )
+        .addDropdown((d) =>
+          d
+            .addOption("server", "Server")
+            .addOption("client", "Client")
+            .setValue(this.plugin.getDeviceRole())
+            .onChange(async (v) => {
+              await this.plugin.setDeviceRole(v as DeviceRole);
+              this.display();
+            })
+        );
+    }
+
+    if (this.plugin.isClientMode()) {
       new Setting(containerEl)
         .setName("Setup")
-        .setDesc("Tap to find your sync server automatically.")
+        .setDesc("Find your sync server automatically.")
         .addButton((b) =>
           b.setButtonText("Set up connection").onClick(async () => {
             await this.plugin.changeServer();
@@ -57,7 +76,7 @@ export class ObsyncSettingsTab extends PluginSettingTab {
         })
       );
 
-    if (!this.plugin.isMobile()) {
+    if (this.plugin.isServerMode()) {
       const urls = this.plugin.getServerUrls();
       const err = this.plugin.getServerError();
       const serverDesc = this.svc.server
@@ -92,7 +111,7 @@ export class ObsyncSettingsTab extends PluginSettingTab {
       );
     }
 
-    if (this.plugin.isMobile()) {
+    if (this.plugin.isClientMode()) {
       new Setting(containerEl)
         .setName("Connection")
         .setDesc(this.connectionDescription())
@@ -132,7 +151,7 @@ export class ObsyncSettingsTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Auto-sync")
       .setDesc(
-        "Sync when files change and (on mobile) poll the server every interval (ms). Near-instant by default."
+        "Sync when files change and (in client mode) poll the server every interval (ms). Near-instant by default."
       )
       .addToggle((t) =>
         t
@@ -251,7 +270,7 @@ export class ObsyncSettingsTab extends PluginSettingTab {
   }
 
   private connectionDescription(): string {
-    if (!this.plugin.isMobile()) {
+    if (this.plugin.isServerMode()) {
       return this.svc.server
         ? `Server is running on this device (port ${this.svc.server.port}).`
         : "Server not running.";
@@ -262,7 +281,7 @@ export class ObsyncSettingsTab extends PluginSettingTab {
       case "connected": {
         const code = this.plugin.getVerifyCode();
         return code
-          ? `Connected. Verification code: ${code} (must match the desktop's).`
+          ? `Connected. Verification code: ${code} (must match the server's).`
           : "Connected.";
       }
       case "not_found":
@@ -275,14 +294,14 @@ export class ObsyncSettingsTab extends PluginSettingTab {
   private async renderPairing() {
     const { containerEl } = this;
     new Setting(containerEl).setName("Devices").setHeading();
-    const pairing = this.svc.pairing;
-    if (!pairing) {
+    if (!this.plugin.isServerMode() || !this.svc.pairing) {
       containerEl.createEl("p", {
-        text: "Pairing is desktop-only.",
+        text: "Pairing approval is managed on the server device.",
         cls: "obsync-muted",
       });
       return;
     }
+    const pairing = this.svc.pairing;
     const pending = await pairing.pendingDevices();
     if (pending.length > 0) {
       new Setting(containerEl).setName("Awaiting approval").setHeading();

@@ -35,8 +35,10 @@ Obsync is an alternative that keeps your notes on your devices:
 ## Requirements
 
 - **Obsidian desktop** (Windows, macOS, or Linux) on the device that runs the
-  server.
-- **Obsidian mobile** on the device that syncs as the client.
+  **Server** role.
+- **Obsidian mobile or desktop** on the device that syncs with the **Client**
+  role (desktops can switch between Server and Client in **Settings → Obsync →
+  Role**; mobile is always Client).
 - Both devices on the **same network** (Wi-Fi or phone hotspot), and the
   client must be able to reach the server's IP on port `42042`.
 - **Enable the plugin on both devices.** Server and client roles are a setting,
