@@ -62,7 +62,7 @@ export class SecureGate {
     private inner: {
       handle(
         msg: ProtocolMessage,
-        out?: { issued?: IssuedSession }
+        out?: { issued?: IssuedSession; sessionKey?: string }
       ): Promise<ProtocolMessage>;
     }
   ) {}
@@ -122,7 +122,7 @@ export class SecureGate {
     sess.lastSeq = env.n;
     sess.lastUsed = Date.now();
 
-    const reply = await this.inner.handle(msg);
+    const reply = await this.inner.handle(msg, { sessionKey: env.t });
     const sealed = await sealMessage(sess.keys, env.n, reply);
     return JSON.stringify(sealed);
   }

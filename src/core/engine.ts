@@ -92,15 +92,16 @@ export class SyncEngine {
     await this.saveRevisionCounter();
   }
 
-  /** Port of mark_synced. */
-  async markSynced(path: string): Promise<void> {
+  /** Port of mark_synced. When `expectedHash` is given, only marks synced if
+   *  the indexed file still matches that hash (prevents masking concurrent edits). */
+  async markSynced(path: string, expectedHash?: Uint8Array): Promise<void> {
     await this.requireLoaded();
     const existing = await this.store.getFileState(path);
-    if (existing) {
-      existing.sync_state = SyncState.Synced;
-      existing.synced_hash = existing.content_hash;
-      await this.store.upsertFileState(existing);
-    }
+    if (!existing) return;
+    if (expectedHash && !bytesEqual(existing.content_hash, expectedHash)) return;
+    existing.sync_state = SyncState.Synced;
+    existing.synced_hash = existing.content_hash;
+    await this.store.upsertFileState(existing);
   }
 
   /** Port of mark_conflict. */

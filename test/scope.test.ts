@@ -270,9 +270,9 @@ describe("per-file sync selection over the wire", () => {
     fs.writeFileSync(path.join(client.root, "notes/secret.md"), "local secret");
     await client.engine.refreshIndex(false);
     report = await runClientSession(client.engine, HttpClientTransport.forNode(url));
-    // The push is attempted and counted (the client never reads push acks,
-    // same as the Rust TCP client) — but the server refuses it.
-    expect(report.pushed_files).toBe(1);
+    // Server refuses the out-of-scope push; client honors the nack instead of
+    // counting it as pushed or marking it synced.
+    expect(report.pushed_files).toBe(0);
     // The refused push must not overwrite the server's own copy.
     expect(fs.readFileSync(path.join(serverVault.root, "notes/secret.md"), "utf8")).toBe(
       "server secret"

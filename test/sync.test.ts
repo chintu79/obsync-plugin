@@ -285,4 +285,86 @@ describe("desktop sync round-trip", () => {
     expect(serverSnaps.length).toBe(1);
     expect(serverSnaps[0].relative_path).toBe("notes/ideas.md");
   });
+
+  it("rejects pulled files whose content hash does not match the manifest", async () => {
+    const tampered = new NodeVaultAdapter(serverVault.root);
+    const origRead = tampered.readBinary.bind(tampered);
+    tampered.readBinary = async (rel: string) => {
+      if (rel === "notes/ideas.md") return new TextEncoder().encode("corrupted bytes");
+      return origRead(rel);
+    };
+    const badServer = new SyncServer(serverVault.engine, tampered);
+    const badSrv = await startRpcServer((msg) => badServer.handle(msg), 0);
+    const badUrl = `http://127.0.0.1:${badSrv.port}${RPC_PATH}`;
+
+    const client = await makeVault("client", {});
+    const report = await runClientSession(client.engine, HttpClientTransport.forNode(badUrl));
+    expect(fs.existsSync(path.join(client.root, "notes/hello.md"))).toBe(true);
+    expect(fs.existsSync(path.join(client.root, "notes/ideas.md"))).toBe(false);
+    expect(report.pulled_files).toBe(1);
+    await badSrv.close();
+  });
+
+  it("does not mark a push synced when the server rejects the operation", async () => {
+    const scopedServer = new SyncServer(serverVault.engine, serverVault.adapter, () => ({
+      entries: [],
+      excludes: ["notes/local.md"],
+    }));
+    const srv = await startRpcServer((msg) => scopedServer.handle(msg), 0);
+    const scopedUrl = `http://127.0.0.1:${srv.port}${RPC_PATH}`;
+
+    const client = await makeVault("client", { "notes/local.md": "stay local" });
+    const report = await runClientSession(client.engine, HttpClientTransport.forNode(scopedUrl));
+    expect(report.pushed_files).toBe(0);
+    const state = await client.store.getFileState("notes/local.md");
+    expect(state?.synced_hash).toBeNull();
+    await srv.close();
+  });
+
+  it("isolates concurrent chunk uploads from different clients with the same request_id", async () => {
+    const syncServer = new SyncServer(serverVault.engine, serverVault.adapter);
+    const opA = await syncServer.handle(
+      {
+        version: 1,
+        message_type: "sync_operation",
+        request_id: 1,
+        payload: { operation_type: 0, relative_path: "a.md", size: 5, modified_at: 100 },
+      },
+      "session-a"
+    );
+    const opB = await syncServer.handle(
+      {
+        version: 1,
+        message_type: "sync_operation",
+        request_id: 1,
+        payload: { operation_type: 0, relative_path: "b.md", size: 5, modified_at: 100 },
+      },
+      "session-b"
+    );
+    expect((opA.payload as { ok: boolean }).ok).toBe(true);
+    expect((opB.payload as { ok: boolean }).ok).toBe(true);
+
+    const chunkA = await syncServer.handle(
+      {
+        version: 1,
+        message_type: "file_chunk",
+        request_id: 1,
+        payload: { relative_path: "a.md", offset: 0, data_b64: btoa("alpha"), is_last: true },
+      },
+      "session-a"
+    );
+    const chunkB = await syncServer.handle(
+      {
+        version: 1,
+        message_type: "file_chunk",
+        request_id: 1,
+        payload: { relative_path: "b.md", offset: 0, data_b64: btoa("bravo"), is_last: true },
+      },
+      "session-b"
+    );
+    expect((chunkA.payload as { ok: boolean }).ok).toBe(true);
+    expect((chunkB.payload as { ok: boolean }).ok).toBe(true);
+    expect(fs.readFileSync(path.join(serverVault.root, "a.md"), "utf8")).toBe("alpha");
+    expect(fs.readFileSync(path.join(serverVault.root, "b.md"), "utf8")).toBe("bravo");
+  });
 });

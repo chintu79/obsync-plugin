@@ -171,7 +171,7 @@ export class PairingServer {
    */
   async handle(
     msg: ProtocolMessage,
-    out?: { issued?: IssuedSession }
+    out?: { issued?: IssuedSession; sessionKey?: string }
   ): Promise<ProtocolMessage> {
     if (msg.message_type === "pair_request") {
       return this.handlePairRequest(msg, out);
@@ -179,8 +179,7 @@ export class PairingServer {
     if (msg.message_type === "hello") {
       return this.handleHello(msg, out);
     }
-    // Unreachable through the SecureGate; direct SyncServer use in tests.
-    return this.syncServer.handle(msg);
+    return this.syncServer.handle(msg, out?.sessionKey);
   }
 
   private async handlePairRequest(

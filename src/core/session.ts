@@ -13,7 +13,7 @@ import {
   newMessage,
 } from "./protocol";
 import { SyncEngine, SyncReport } from "./engine";
-import { VaultAdapter } from "./vault";
+import { VaultAdapter, atomicWrite } from "./vault";
 import { manifestToWire, manifestFromWire } from "./protocol";
 import { Scope, allows, everythingScope } from "./scope";
 import { snapshotContent } from "./versioning";
@@ -197,8 +197,9 @@ interface PendingWrite {
 }
 
 export class SyncServer {
-  private pending = new Map<number, PendingWrite>();
+  private pending = new Map<string, PendingWrite>();
   private getScope: () => Scope;
+  private opChain: Promise<void> = Promise.resolve();
 
   constructor(
     private engine: SyncEngine,
@@ -208,7 +209,32 @@ export class SyncServer {
     this.getScope = getScope ?? everythingScope;
   }
 
-  async handle(msg: ProtocolMessage): Promise<ProtocolMessage> {
+  private pendingKey(clientKey: string, requestId: number): string {
+    return `${clientKey}:${requestId}`;
+  }
+
+  private serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opChain.then(fn, fn);
+    this.opChain = run.then(
+      () => {},
+      () => {}
+    );
+    return run;
+  }
+
+  async handle(msg: ProtocolMessage, clientKey = "default"): Promise<ProtocolMessage> {
+    if (msg.message_type === "ping") {
+      // Liveness probe used by zero-config server discovery. Stateless —
+      // bypass the operation lock so discovery stays responsive.
+      return ack(true);
+    }
+    return this.serialized(() => this.handleUnlocked(msg, clientKey));
+  }
+
+  private async handleUnlocked(
+    msg: ProtocolMessage,
+    clientKey: string
+  ): Promise<ProtocolMessage> {
     switch (msg.message_type) {
       case "hello": {
         // No pairing gate here — PairingServer wraps this to gate approvals.
@@ -251,22 +277,22 @@ export class SyncServer {
 
       case "sync_operation": {
         const op = msg.payload as SyncOperationPayload;
-        return this.handleOperation(msg.request_id, op);
+        return this.handleOperation(clientKey, msg.request_id, op);
       }
 
       case "file_chunk": {
-        return this.handleChunk(msg);
+        return this.handleChunk(clientKey, msg);
       }
 
       case "disconnect": {
-        this.pending.delete(msg.request_id);
-        return ack(true);
-      }
-
-      case "ping": {
-        // Liveness probe used by zero-config server discovery. Stateless —
-        // any reachable Obsync server answers ok, which is what distinguishes
-        // it from a random device that happens to have the port open.
+        if (clientKey !== "default") {
+          const prefix = `${clientKey}:`;
+          for (const key of this.pending.keys()) {
+            if (key.startsWith(prefix)) this.pending.delete(key);
+          }
+        } else {
+          this.pending.delete(this.pendingKey(clientKey, msg.request_id));
+        }
         return ack(true);
       }
 
@@ -288,6 +314,7 @@ export class SyncServer {
   }
 
   private async handleOperation(
+    clientKey: string,
     sessionId: number,
     op: SyncOperationPayload
   ): Promise<ProtocolMessage> {
@@ -313,7 +340,7 @@ export class SyncServer {
       ? await this.engine.planConflictCopy(path, expected, false)
       : null;
     const dest = copy ?? path;
-    this.pending.set(sessionId, {
+    this.pending.set(this.pendingKey(clientKey, sessionId), {
       dest,
       originalDest: path,
       expected,
@@ -323,9 +350,13 @@ export class SyncServer {
     return ack(true, undefined, dest !== path ? dest : undefined);
   }
 
-  private async handleChunk(msg: ProtocolMessage): Promise<ProtocolMessage> {
+  private async handleChunk(
+    clientKey: string,
+    msg: ProtocolMessage
+  ): Promise<ProtocolMessage> {
     const chunk = msg.payload as FileChunkPayload;
-    const pend = this.pending.get(msg.request_id);
+    const key = this.pendingKey(clientKey, msg.request_id);
+    const pend = this.pending.get(key);
     if (!pend) {
       return ack(false, "no pending operation for this request_id");
     }
@@ -335,10 +366,14 @@ export class SyncServer {
     }
 
     const data = concatBytes(pend.chunks);
-    this.pending.delete(msg.request_id);
-    const hash = pend.expected ?? contentHash(data);
+    this.pending.delete(key);
+    const actualHash = contentHash(data);
+    if (pend.expected && !bytesEq(actualHash, pend.expected)) {
+      return ack(false, `content hash mismatch for ${pend.originalDest}`);
+    }
+    const hash = pend.expected ?? actualHash;
     await snapshotIfOverwriting(this.vault, pend.dest, data);
-    await this.vault.write(pend.dest, data);
+    await atomicWrite(this.vault, pend.dest, data);
     if (pend.dest !== pend.originalDest) {
       await this.engine.recordRemoteFile(pend.dest, hash, data.length, pend.modified_at);
     } else {
@@ -396,10 +431,10 @@ async function pullFileTo(
   const data = concatBytes(buf);
   const actual = contentHash(data);
   if (!bytesEq(actual, remote.content_hash)) {
-    // hash mismatch after pull — matches Rust's warn-only behavior
+    throw new Error(`hash mismatch pulling ${path}`);
   }
   await snapshotIfOverwriting(engine.vaultAdapter(), dest, data);
-  await engine.vaultAdapter().write(dest, data);
+  await atomicWrite(engine.vaultAdapter(), dest, data);
   return total;
 }
 
@@ -418,9 +453,10 @@ async function pushFile(
     size: local.size,
     modified_at: local.modified_at,
   };
-  await transport.exchange(newMessage("sync_operation", sessionId, payload));
+  const opReply = await transport.exchange(newMessage("sync_operation", sessionId, payload));
+  assertAckOk(opReply, `server rejected push of ${path}`);
   await sendFileData(engine, transport, path, sessionId);
-  await engine.markSynced(path);
+  await engine.markSynced(path, local.content_hash);
 }
 
 async function sendFileData(
@@ -441,10 +477,21 @@ async function sendFileData(
       data_b64: bytesToBase64(data.slice(offset, end)),
       is_last: isLast,
     };
-    await transport.exchange(newMessage("file_chunk", sessionId, chunk));
+    const chunkReply = await transport.exchange(newMessage("file_chunk", sessionId, chunk));
+    assertAckOk(chunkReply, `server rejected chunk for ${path}`);
     offset = end;
     if (isLast) break;
   } while (offset < total);
+}
+
+function assertAckOk(reply: ProtocolMessage, context: string): void {
+  if (reply.message_type !== "operation_ack") {
+    throw new Error(`${context}: unexpected reply ${reply.message_type}`);
+  }
+  const payload = reply.payload as OperationAckPayload | undefined;
+  if (!payload?.ok) {
+    throw new Error(`${context}${payload?.error ? `: ${payload.error}` : ""}`);
+  }
 }
 
 function ack(ok: boolean, error?: string, landedPath?: string): ProtocolMessage {
