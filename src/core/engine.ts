@@ -213,11 +213,13 @@ export class SyncEngine {
     await this.requireLoaded();
     this.setState(SyncStateMachine.Syncing);
     const result = await scanVault(this.vault);
-    for (const file of result.files) {
-      await this.store.upsertFileState(file);
-    }
-    this.revisionCounter = result.revisionCounter;
-    await this.saveRevisionCounter();
+    await this.store.batch(async () => {
+      for (const file of result.files) {
+        await this.store.upsertFileState(file);
+      }
+      this.revisionCounter = result.revisionCounter;
+      await this.saveRevisionCounter();
+    });
     this.setState(SyncStateMachine.Idle);
   }
 
@@ -238,41 +240,43 @@ export class SyncEngine {
     const result = await scanVault(this.vault, existingMap);
     const onDisk = new Map(result.files.map((f) => [f.relative_path, f]));
 
-    for (const state of existing) {
-      const disk = onDisk.get(state.relative_path);
-      if (disk) {
-        if (
-          !bytesEqual(disk.content_hash, state.content_hash) ||
-          disk.modified_at !== state.modified_at ||
-          disk.size !== state.size
-        ) {
+    await this.store.batch(async () => {
+      for (const state of existing) {
+        const disk = onDisk.get(state.relative_path);
+        if (disk) {
+          if (
+            !bytesEqual(disk.content_hash, state.content_hash) ||
+            disk.modified_at !== state.modified_at ||
+            disk.size !== state.size
+          ) {
+            this.revisionCounter += 1;
+            const updated = { ...disk, revision: this.revisionCounter };
+            updated.synced_hash = state.synced_hash;
+            await this.store.upsertFileState(updated);
+          }
+        } else if (detectDeletions) {
           this.revisionCounter += 1;
-          const updated = { ...disk, revision: this.revisionCounter };
-          updated.synced_hash = state.synced_hash;
-          await this.store.upsertFileState(updated);
+          await this.store.deleteFileState(state.relative_path);
+          await this.store.upsertTombstone({
+            relative_path: state.relative_path,
+            revision: this.revisionCounter,
+            deleted_at: nowMillis(),
+            agreed_hash: state.synced_hash ?? state.content_hash,
+          });
         }
-      } else if (detectDeletions) {
-        this.revisionCounter += 1;
-        await this.store.deleteFileState(state.relative_path);
-        await this.store.upsertTombstone({
-          relative_path: state.relative_path,
-          revision: this.revisionCounter,
-          deleted_at: nowMillis(),
-          agreed_hash: state.synced_hash ?? state.content_hash,
-        });
+        // else: missing from disk but not authoritative — leave as-is
       }
-      // else: missing from disk but not authoritative — leave as-is
-    }
 
-    for (const disk of result.files) {
-      if (!existing.some((s) => s.relative_path === disk.relative_path)) {
-        this.revisionCounter += 1;
-        const state = { ...disk, revision: this.revisionCounter };
-        await this.store.upsertFileState(state);
+      for (const disk of result.files) {
+        if (!existing.some((s) => s.relative_path === disk.relative_path)) {
+          this.revisionCounter += 1;
+          const state = { ...disk, revision: this.revisionCounter };
+          await this.store.upsertFileState(state);
+        }
       }
-    }
 
-    await this.saveRevisionCounter();
+      await this.saveRevisionCounter();
+    });
     this.setState(SyncStateMachine.Idle);
   }
 
@@ -383,14 +387,26 @@ export class SyncEngine {
       await this.vault.remove(path);
     }
     const state = await this.store.getFileState(path);
-    await this.store.deleteFileState(path);
     this.revisionCounter += 1;
-    await this.store.upsertTombstone({
-      relative_path: path,
-      revision: this.revisionCounter,
-      deleted_at: nowMillis(),
-      agreed_hash: state ? (state.synced_hash ?? state.content_hash) : null,
+    await this.store.batch(async () => {
+      await this.store.deleteFileState(path);
+      await this.store.upsertTombstone({
+        relative_path: path,
+        revision: this.revisionCounter,
+        deleted_at: nowMillis(),
+        agreed_hash: state ? (state.synced_hash ?? state.content_hash) : null,
+      });
+      await this.saveRevisionCounter();
     });
+  }
+
+  async pruneStore(options?: {
+    now?: number;
+    maxTombstoneAgeMs?: number;
+    maxResolvedConflicts?: number;
+  }): Promise<{ prunedTombstones: number; prunedConflicts: number }> {
+    await this.requireLoaded();
+    return this.store.prune(options);
   }
 
   async fileCount(): Promise<number> {

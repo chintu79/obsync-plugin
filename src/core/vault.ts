@@ -42,3 +42,46 @@ export interface VaultAdapter {
   /** stat-ish: [mtime epoch millis, size bytes]. */
   stat(path: string): Promise<{ mtime: number; size: number } | null>;
 }
+
+/**
+ * Write `data` to `path` via a sibling `.tmp` file and rename so a crash or
+ * failed write cannot leave a truncated file behind. When `backup` is true,
+ * the previous contents of `path` are first copied to `${path}.bak`.
+ *
+ * Both `.tmp` and `.bak` suffixes are already ignored by the vault scanner.
+ */
+export async function atomicWrite(
+  vault: VaultAdapter,
+  path: string,
+  data: Uint8Array | string,
+  options?: { backup?: boolean }
+): Promise<void> {
+  const tmp = `${path}.tmp`;
+  await vault.write(tmp, data);
+
+  if (options?.backup && (await vault.exists(path))) {
+    const bak = `${path}.bak`;
+    const bakTmp = `${bak}.tmp`;
+    const prev = await vault.readBinary(path);
+    await vault.write(bakTmp, prev);
+    await replaceFile(vault, bakTmp, bak);
+  }
+
+  await replaceFile(vault, tmp, path);
+}
+
+async function replaceFile(
+  vault: VaultAdapter,
+  from: string,
+  to: string
+): Promise<void> {
+  try {
+    await vault.rename(from, to);
+  } catch {
+    // Some adapters (e.g. Obsidian/Windows) refuse to rename over an existing file.
+    if (await vault.exists(to)) {
+      await vault.remove(to);
+    }
+    await vault.rename(from, to);
+  }
+}

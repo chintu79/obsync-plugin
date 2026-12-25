@@ -104,4 +104,57 @@ describe("store", () => {
     const store = new Store(vault);
     expect(await store.fileCount()).toBe(0);
   });
+
+  it("writes a backup and recovers from it when index.json is corrupt", async () => {
+    const { root, vault } = makeStore();
+    const s1 = new Store(vault);
+    await s1.upsertFileState(newFileState("first.md", testHash(), 10, 100, 1));
+    await s1.upsertFileState(newFileState("second.md", testHash(), 20, 200, 2));
+
+    // Corrupt the primary index after the backup was created on the second write.
+    fs.writeFileSync(path.join(root, INDEX_PATH), "{truncated");
+    const s2 = new Store(vault);
+    expect(await s2.fileCount()).toBe(1);
+    expect(await s2.getFileState("first.md")).not.toBeNull();
+  });
+
+  it("batches multiple mutations into a single persist write", async () => {
+    const { vault } = makeStore();
+    let writes = 0;
+    const origWrite = vault.write.bind(vault);
+    vault.write = async (p, data) => {
+      if (p.startsWith(INDEX_PATH) && p.endsWith(".tmp") && !p.includes(".bak")) writes += 1;
+      return origWrite(p, data);
+    };
+
+    const store = new Store(vault);
+    await store.batch(async () => {
+      await store.upsertFileState(newFileState("a.md", testHash(), 1, 1, 1));
+      await store.upsertFileState(newFileState("b.md", testHash(), 2, 2, 2));
+      await store.upsertFileState(newFileState("c.md", testHash(), 3, 3, 3));
+      expect(writes).toBe(0);
+    });
+    expect(writes).toBe(1);
+    expect(await store.fileCount()).toBe(3);
+  });
+
+  it("prunes expired tombstones and excess resolved conflicts", async () => {
+    const { store } = makeStore();
+    const now = 1_000_000;
+    await store.upsertTombstone({ relative_path: "old.md", revision: 1, deleted_at: now - 1000, agreed_hash: null });
+    await store.upsertTombstone({ relative_path: "fresh.md", revision: 2, deleted_at: now - 50, agreed_hash: null });
+
+    await store.recordConflict("c1.md", testHash(), null);
+    await store.recordConflict("c2.md", testHash(), null);
+    await store.recordConflict("c3.md", testHash(), null);
+    const unresolved = await store.getUnresolvedConflicts();
+    await store.markConflictResolved(unresolved[0].id);
+    await store.markConflictResolved(unresolved[1].id);
+    // Keep one unresolved conflict untouched.
+
+    const pruned = await store.prune({ now, maxTombstoneAgeMs: 500, maxResolvedConflicts: 1 });
+    expect(pruned).toEqual({ prunedTombstones: 1, prunedConflicts: 1 });
+    expect((await store.getTombstones()).map((t) => t.relative_path)).toEqual(["fresh.md"]);
+    expect((await store.getUnresolvedConflicts()).length).toBe(1);
+  });
 });

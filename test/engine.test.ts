@@ -162,6 +162,21 @@ describe("engine", () => {
     expect(m.files[0].revision).toBe(1);
   });
 
+  it("revision counter persists after applyOperation delete", async () => {
+    const { root, vault, engine } = makeEngine();
+    fs.writeFileSync(path.join(root, "a.md"), "hello");
+    await initEngine(engine);
+    await engine.initialIndex();
+
+    await engine.applyOperation({ op: "delete", path: "a.md" });
+
+    const reloaded = new SyncEngine(vault, new Store(vault), "test-device");
+    await initEngine(reloaded);
+    const m = await reloaded.buildManifest();
+    expect(m.revision_counter).toBe(2);
+    expect(m.tombstones[0].revision).toBe(2);
+  });
+
   it("generates conflict copy paths like Rust", () => {
     expect(generateConflictPath("notes/idea.md", "pixel")).toBe("notes/idea.conflict-pixel.md");
     expect(generateConflictPath("notes/README", "desktop")).toBe("notes/README.conflict-desktop");

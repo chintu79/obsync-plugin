@@ -1,7 +1,10 @@
 import { Blake3Hash, FileState, Tombstone } from "./state";
-import { VaultAdapter } from "./vault";
+import { VaultAdapter, atomicWrite } from "./vault";
 
 export const INDEX_PATH = ".obsync/index.json";
+export const INDEX_BACKUP_PATH = `${INDEX_PATH}.bak`;
+export const DEFAULT_TOMBSTONE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_RESOLVED_CONFLICTS = 50;
 
 export interface ConflictEntry {
   id: number;
@@ -126,6 +129,9 @@ export class Store {
   private nextConflictId = 1;
   private loaded = false;
   private indexPath: string;
+  private batchDepth = 0;
+  private dirty = false;
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(
     private vault: VaultAdapter,
@@ -134,16 +140,42 @@ export class Store {
     this.indexPath = indexPath;
   }
 
+  private get backupPath(): string {
+    return `${this.indexPath}.bak`;
+  }
+
+  private async tryReadIndex(path: string): Promise<SerializedIndex | null> {
+    if (!(await this.vault.exists(path))) return null;
+    try {
+      const raw = await this.vault.readText(path);
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return null;
+      }
+      return parsed as SerializedIndex;
+    } catch {
+      return null;
+    }
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
-    if (!(await this.vault.exists(this.indexPath))) return;
-    const raw = await this.vault.readText(this.indexPath);
-    let data: SerializedIndex;
-    try {
-      data = JSON.parse(raw) as SerializedIndex;
-    } catch {
-      return; // corrupt index → start fresh
+    let data = await this.tryReadIndex(this.indexPath);
+    if (!data) {
+      const mainExists = await this.vault.exists(this.indexPath);
+      const backup = await this.tryReadIndex(this.backupPath);
+      if (backup) {
+        if (mainExists) {
+          console.warn(`obsync: ${this.indexPath} was corrupt; recovered from ${this.backupPath}`);
+        }
+        data = backup;
+      } else {
+        if (mainExists) {
+          console.warn(`obsync: ${this.indexPath} was corrupt and no valid backup found; starting fresh`);
+        }
+        return;
+      }
     }
     for (const s of data.file_states ?? []) {
       const f = stateFromSerialized(s);
@@ -184,7 +216,38 @@ export class Store {
     }
   }
 
+  /**
+   * Run multiple store mutations while deferring persistence to a single atomic
+   * write when the outermost batch completes.
+   */
+  async batch<T>(fn: () => Promise<T>): Promise<T> {
+    await this.load();
+    this.batchDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.dirty) {
+        await this.flush();
+      }
+    }
+  }
+
+  /** Flush pending batched mutations to disk immediately. */
+  async flush(): Promise<void> {
+    if (!this.dirty) return;
+    this.dirty = false;
+    await this.writeSnapshot();
+  }
+
   private async persist(): Promise<void> {
+    this.dirty = true;
+    if (this.batchDepth > 0) return;
+    this.dirty = false;
+    await this.writeSnapshot();
+  }
+
+  private serialize(): string {
     const data: SerializedIndex = {
       schema: 2,
       file_states: [...this.files.values()].map(stateToSerialized),
@@ -211,7 +274,59 @@ export class Store {
       })),
       config: Object.fromEntries(this.config),
     };
-    await this.vault.write(this.indexPath, JSON.stringify(data));
+    return JSON.stringify(data);
+  }
+
+  private writeSnapshot(): Promise<void> {
+    // Capture serialized state synchronously so queued writes preserve order
+    // and never race on the temp/backup paths.
+    const serialized = this.serialize();
+    const run = this.persistChain.then(() =>
+      atomicWrite(this.vault, this.indexPath, serialized, { backup: true })
+    );
+    // Keep the chain alive even if one write rejects.
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Compact unbounded metadata: remove tombstones older than
+   * `maxTombstoneAgeMs` and retain only the newest `maxResolvedConflicts`
+   * resolved conflict records.
+   */
+  async prune(options?: {
+    now?: number;
+    maxTombstoneAgeMs?: number;
+    maxResolvedConflicts?: number;
+  }): Promise<{ prunedTombstones: number; prunedConflicts: number }> {
+    await this.load();
+    const now = options?.now ?? Date.now();
+    const maxAge = options?.maxTombstoneAgeMs ?? DEFAULT_TOMBSTONE_MAX_AGE_MS;
+    const maxResolved = options?.maxResolvedConflicts ?? DEFAULT_MAX_RESOLVED_CONFLICTS;
+
+    let prunedTombstones = 0;
+    const cutoff = now - maxAge;
+    for (const [p, t] of this.tombstones) {
+      if (t.deleted_at < cutoff) {
+        this.tombstones.delete(p);
+        prunedTombstones += 1;
+      }
+    }
+
+    const unresolved = this.conflicts.filter((c) => !c.resolved);
+    const resolved = this.conflicts
+      .filter((c) => c.resolved)
+      .sort((a, b) => b.detected_at - a.detected_at);
+    const keptResolved = resolved.slice(0, Math.max(0, maxResolved));
+    const prunedConflicts = resolved.length - keptResolved.length;
+    if (prunedConflicts > 0) {
+      this.conflicts = [...unresolved, ...keptResolved];
+    }
+
+    if (prunedTombstones > 0 || prunedConflicts > 0) {
+      await this.persist();
+    }
+    return { prunedTombstones, prunedConflicts };
   }
 
   // ---- file states ----
