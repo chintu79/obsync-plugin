@@ -201,4 +201,37 @@ describe("pairing", () => {
       })
     ).rejects.toThrow(/not approved/);
   });
+
+  it("recognizes approved devices immediately after restart without calling loadApproved()", async () => {
+    const pair = new PairingClient(mobileIdentity);
+    await pairingServer.approveDevice(pair.buildPairRequest());
+
+    // Simulate a server restart with a brand-new PairingServer instance.
+    const restarted = new PairingServer(
+      serverVault.adapter,
+      serverIdentity,
+      new SyncServer(serverVault.engine, serverVault.adapter)
+    );
+    const reply = await restarted.handle(
+      newMessage("pair_request", 1, pair.buildPairRequest())
+    );
+    expect(reply.message_type).toBe("pair_ack");
+    expect((reply.payload as { approved: boolean }).approved).toBe(true);
+  });
+
+  it("recovers approved devices from backup when approved.json is corrupt", async () => {
+    const otherIdentity = DeviceIdentity.generate("Tablet");
+    await pairingServer.approveDevice(new PairingClient(mobileIdentity).buildPairRequest());
+    await pairingServer.approveDevice(new PairingClient(otherIdentity).buildPairRequest());
+
+    fs.writeFileSync(path.join(serverVault.root, ".obsync/approved.json"), "{corrupt");
+
+    const restarted = new PairingServer(
+      serverVault.adapter,
+      serverIdentity,
+      new SyncServer(serverVault.engine, serverVault.adapter)
+    );
+    const list = await restarted.approvedList();
+    expect(list.map((d) => d.device_id)).toContain(mobileIdentity.device_id);
+  });
 });

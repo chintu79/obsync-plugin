@@ -8,7 +8,7 @@ import {
   newMessage,
 } from "./protocol";
 import { SyncServer } from "./session";
-import { VaultAdapter } from "./vault";
+import { VaultAdapter, atomicWrite } from "./vault";
 import type { IssuedSession } from "./secure";
 import {
   bytesToHex,
@@ -39,6 +39,7 @@ export function fingerprintOfPublicKey(publicKey: Uint8Array): string {
  */
 
 const APPROVED_PATH = ".obsync/approved.json";
+const APPROVED_BACKUP_PATH = `${APPROVED_PATH}.bak`;
 
 interface ApprovedDevice {
   device_id: string;
@@ -59,6 +60,7 @@ export class PairingServer {
   private approved = new Map<string, ApprovedDevice>();
   private pending = new Map<string, PendingPairing>();
   private loaded = false;
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(
     private vault: VaultAdapter,
@@ -66,24 +68,47 @@ export class PairingServer {
     private syncServer: SyncServer
   ) {}
 
-  async loadApproved(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
-    if (!(await this.vault.exists(APPROVED_PATH))) return;
+  private async tryReadApproved(path: string): Promise<ApprovedDevice[] | null> {
+    if (!(await this.vault.exists(path))) return null;
     try {
-      const raw = await this.vault.readText(APPROVED_PATH);
-      const list = JSON.parse(raw) as ApprovedDevice[];
-      for (const d of list) this.approved.set(d.device_id, d);
+      const raw = await this.vault.readText(path);
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed as ApprovedDevice[];
     } catch {
-      // corrupt → start fresh
+      return null;
     }
   }
 
-  private async saveApproved(): Promise<void> {
-    await this.vault.write(
-      APPROVED_PATH,
-      JSON.stringify([...this.approved.values()])
+  async loadApproved(): Promise<void> {
+    if (this.loaded) return;
+    this.loaded = true;
+    let list = await this.tryReadApproved(APPROVED_PATH);
+    if (!list) {
+      const mainExists = await this.vault.exists(APPROVED_PATH);
+      const backup = await this.tryReadApproved(APPROVED_BACKUP_PATH);
+      if (backup) {
+        if (mainExists) {
+          console.warn(`obsync: ${APPROVED_PATH} was corrupt; recovered from ${APPROVED_BACKUP_PATH}`);
+        }
+        list = backup;
+      } else {
+        if (mainExists) {
+          console.warn(`obsync: ${APPROVED_PATH} was corrupt and no valid backup found; starting fresh`);
+        }
+        return;
+      }
+    }
+    for (const d of list) this.approved.set(d.device_id, d);
+  }
+
+  private saveApproved(): Promise<void> {
+    const serialized = JSON.stringify([...this.approved.values()]);
+    const run = this.saveChain.then(() =>
+      atomicWrite(this.vault, APPROVED_PATH, serialized, { backup: true })
     );
+    this.saveChain = run.catch(() => {});
+    return run;
   }
 
   /** Approve a device the user clicked "approve" on. */
@@ -177,6 +202,7 @@ export class PairingServer {
     }
 
     const fingerprint = fingerprintOfPublicKey(clientPub);
+    await this.loadApproved();
     const approved = this.isApprovedFingerprint(fingerprint);
     if (!approved) {
       // Derive the SAS from the ECDH secret so BOTH screens can display it;
@@ -231,6 +257,7 @@ export class PairingServer {
     } catch {
       clientPub = null;
     }
+    await this.loadApproved();
     const approved =
       clientPub && clientPub.length === 32
         ? this.isApprovedFingerprint(fingerprintOfPublicKey(clientPub))
