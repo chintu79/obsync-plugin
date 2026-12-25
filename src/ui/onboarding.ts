@@ -101,7 +101,7 @@ export class ObsyncOnboardingModal extends Modal {
         status.addClass("obsync-onboarding-manual");
         status.createSpan({ text: "Enter server address" });
         el.createEl("p", {
-          text: "On the device running Obsync, the address is shown in Settings → Obsync → Connection.",
+          text: "On the device running Obsync, the address is shown in Settings → Obsync → Sync server.",
           cls: "obsync-muted",
         });
         new Setting(el)

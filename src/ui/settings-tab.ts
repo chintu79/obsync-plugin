@@ -58,21 +58,38 @@ export class ObsyncSettingsTab extends PluginSettingTab {
       );
 
     if (!this.plugin.isMobile()) {
-      new Setting(containerEl)
+      const urls = this.plugin.getServerUrls();
+      const err = this.plugin.getServerError();
+      const serverDesc = this.svc.server
+        ? urls.length > 0
+          ? `Listening on ${urls.join(" · ")}`
+          : `Listening on port ${this.svc.server.port}.`
+        : err
+          ? `Failed to start: ${err}`
+          : "Not listening.";
+      const serverSetting = new Setting(containerEl)
         .setName("Sync server")
-        .setDesc(
-          this.svc.server
-            ? `Listening on ${this.svc.serverUrl}`
-            : "Not listening (desktop only)."
-        )
-        .addButton((b) =>
-          b
-            .setButtonText(this.svc.server ? "Stop" : "Start")
-            .onClick(async () => {
-              await this.plugin.toggleServer();
-              this.display();
-            })
+        .setDesc(serverDesc);
+      if (this.svc.server && urls.length > 0) {
+        serverSetting.addButton((b) =>
+          b.setButtonText("Copy URL").onClick(async () => {
+            try {
+              await navigator.clipboard.writeText(urls[0]);
+              new Notice(`Copied ${urls[0]}`);
+            } catch {
+              new Notice(`Server URL: ${urls[0]}`);
+            }
+          })
         );
+      }
+      serverSetting.addButton((b) =>
+        b
+          .setButtonText(this.svc.server ? "Stop" : "Start")
+          .onClick(async () => {
+            await this.plugin.toggleServer();
+            this.display();
+          })
+      );
     }
 
     if (this.plugin.isMobile()) {

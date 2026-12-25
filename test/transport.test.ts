@@ -9,6 +9,7 @@ import {
   decodeMessage,
   RPC_PATH,
   normalizeServerUrl,
+  localLanUrls,
 } from "../src/core/transport";
 import { ProtocolMessage, newMessage } from "../src/core/protocol";
 
@@ -77,6 +78,32 @@ describe("transport", () => {
     const client = HttpClientTransport.forNode(url);
     const reply = await client.exchange(disconnectMessage());
     expect(reply.message_type).toBe("operation_ack");
+  });
+
+  it("close() releases the port immediately even with keep-alive connections", async () => {
+    const s1 = await startRpcServer(
+      async (msg) => newMessage("operation_ack", msg.request_id, { ok: true }),
+      0
+    );
+    const port = s1.port;
+    const client = HttpClientTransport.forNode(`http://127.0.0.1:${port}${RPC_PATH}`);
+    await client.exchange(pingMessage());
+    await s1.close();
+
+    // Immediately rebinding the exact same port must succeed (no EADDRINUSE).
+    const s2 = await startRpcServer(
+      async (msg) => newMessage("operation_ack", msg.request_id, { ok: true }),
+      port
+    );
+    expect(s2.port).toBe(port);
+    await s2.close();
+  });
+
+  it("localLanUrls returns well-formed IPv4 HTTP URLs for the given port", () => {
+    const urls = localLanUrls(42042);
+    for (const u of urls) {
+      expect(u).toMatch(/^http:\/\/\d{1,3}(\.\d{1,3}){3}:42042$/);
+    }
   });
 });
 

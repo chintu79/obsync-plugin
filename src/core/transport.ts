@@ -209,12 +209,18 @@ export async function startRawRpcServer(
   const server = http.createServer((req, res) => {
     void handleRequest(req, res);
   });
+  const sockets = new Set<import("net").Socket>();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
 
   async function handleRequest(
     req: import("http").IncomingMessage,
     res: import("http").ServerResponse
   ) {
-    if (req.method !== "POST" || req.url !== RPC_PATH) {
+    const reqPath = (req.url ?? "").split("?")[0];
+    if (req.method !== "POST" || reqPath !== RPC_PATH) {
       res.writeHead(404).end();
       return;
     }
@@ -236,16 +242,68 @@ export async function startRawRpcServer(
   }
 
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, "0.0.0.0", () => resolve());
+    const onError = (err: Error) => {
+      reject(err);
+    };
+    server.once("error", onError);
+    server.listen(port, "0.0.0.0", () => {
+      server.removeListener("error", onError);
+      server.on("error", (err) => {
+        console.error("obsync: RPC server error:", err);
+      });
+      resolve();
+    });
   });
   const actual = (server.address() as { port: number }).port;
 
   return {
     port: actual,
     close: () =>
-      new Promise<void>((resolve) => server.close(() => resolve())),
+      new Promise<void>((resolve) => {
+        // Release keep-alive sockets immediately so plugin reloads do not hit
+        // EADDRINUSE waiting for idle HTTP connections to expire.
+        const s = server as import("http").Server & {
+          closeIdleConnections?: () => void;
+          closeAllConnections?: () => void;
+        };
+        s.closeIdleConnections?.();
+        s.closeAllConnections?.();
+        for (const sock of sockets) sock.destroy();
+        sockets.clear();
+        server.close(() => resolve());
+      }),
   };
+}
+
+/**
+ * List reachable non-internal IPv4 URLs for the desktop RPC server, ordered
+ * with physical LAN / hotspot interfaces ahead of virtual container bridges.
+ * Safely returns `[]` on platforms without Node `os` (e.g. mobile).
+ */
+export function localLanUrls(port: number): string[] {
+  let os: typeof import("os");
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports -- lazy require("os") is desktop-only, matching require("http") above
+    os = require("os") as typeof import("os");
+  } catch {
+    return [];
+  }
+  const ifaces = os.networkInterfaces();
+  const primary: string[] = [];
+  const secondary: string[] = [];
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!addrs) continue;
+    const isVirtual = /^(docker|br-|veth|virbr|podman|tun|tap)/i.test(name);
+    for (const addr of addrs) {
+      const isIPv4 = addr.family === "IPv4" || (addr.family as unknown) === 4;
+      if (!isIPv4 || addr.internal) continue;
+      if (addr.address.startsWith("169.254.")) continue;
+      const url = `http://${addr.address}:${port}`;
+      if (isVirtual) secondary.push(url);
+      else primary.push(url);
+    }
+  }
+  return [...new Set([...primary, ...secondary])];
 }
 
 export function pingMessage(): ProtocolMessage {

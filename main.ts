@@ -12,9 +12,10 @@ import {
   HttpServerHandle,
   RPC_PATH,
   normalizeServerUrl,
+  localLanUrls,
 } from "./src/core/transport";
 import { SecureGate } from "./src/core/secure";
-import { discoverServer, obsidianProbe, type ServerProbe } from "./src/core/discovery";
+import { discoverServer, obsidianProbe, subnetOfUrl, type ServerProbe } from "./src/core/discovery";
 import { ObsyncOnboardingModal } from "./src/ui/onboarding";
 import { DeviceIdentity, type StoredDeviceIdentity } from "./src/core/identity";
 import { ObsyncSettingsTab } from "./src/ui/settings-tab";
@@ -43,6 +44,7 @@ export default class ObsyncPlugin extends Plugin {
   private syncServer: SyncServer | null = null;
   private pairing: PairingServer | null = null;
   private statusBarEl: HTMLElement | null = null;
+  private serverError = "";
 
   /** Server URL configured in settings (mobile). */
   serverUrl = "";
@@ -164,6 +166,7 @@ export default class ObsyncPlugin extends Plugin {
               (body) => gate.handleBody(body),
               DEFAULT_PORT
             );
+            this.serverError = "";
           } catch (e) {
             lastErr = e;
             console.warn(`obsync: server auto-start attempt ${attempt + 1} failed:`, e);
@@ -171,13 +174,15 @@ export default class ObsyncPlugin extends Plugin {
           }
         }
         if (!this.server) {
+          this.serverError = lastErr instanceof Error ? lastErr.message : String(lastErr ?? "unknown error");
           console.error("obsync: could not auto-start sync server:", lastErr);
+          new Notice(`Obsync server failed to start on port ${DEFAULT_PORT}: ${this.serverError}`);
         }
       }
     }
 
     if (Platform.isDesktop) {
-      this.connectionStatus = "connected";
+      this.connectionStatus = this.server ? "connected" : "not_found";
       this.updateStatusBar();
     } else {
       // Mobile: connect to the desktop server. With a saved URL, probe it
@@ -220,7 +225,9 @@ export default class ObsyncPlugin extends Plugin {
   }
 
   onunload() {
-    void this.server?.close();
+    const srv = this.server;
+    this.server = null;
+    void srv?.close();
     if (this.syncDebounce !== null) window.clearTimeout(this.syncDebounce);
     if (this.pollTimer !== null) window.clearInterval(this.pollTimer);
   }
@@ -301,8 +308,12 @@ export default class ObsyncPlugin extends Plugin {
     const modal = new ObsyncOnboardingModal(this.app, {
       savedUrl: prefillUrl ?? this.serverUrl,
       discover: async () => {
+        const hint = prefillUrl ?? this.serverUrl;
+        const subnet = hint ? subnetOfUrl(hint) : null;
         const outcome = await discoverServer({
           probe: this.probeFn!,
+          preferredUrls: hint ? [normalizeServerUrl(hint)] : undefined,
+          preferredSubnets: subnet ? [subnet] : undefined,
           onProgress: (tried, total) => modal.setProgress(tried, total),
         });
         return outcome.found ? outcome.url! : null;
@@ -385,12 +396,31 @@ export default class ObsyncPlugin extends Plugin {
   }
 
   private serviceState() {
+    const plugin = this;
     return {
-      engine: this.engine,
-      server: this.server,
-      serverUrl: this.serverUrl,
-      pairing: this.pairing,
-    } as const;
+      get engine() {
+        return plugin.engine;
+      },
+      get server() {
+        return plugin.server;
+      },
+      get serverUrl() {
+        return plugin.serverUrl;
+      },
+      get pairing() {
+        return plugin.pairing;
+      },
+    };
+  }
+
+  /** Reachable LAN URLs for the desktop server (empty when stopped or mobile). */
+  getServerUrls(): string[] {
+    if (Platform.isMobile || !this.server) return [];
+    return localLanUrls(this.server.port);
+  }
+
+  getServerError(): string {
+    return this.serverError;
   }
 
   async saveServerUrl(url: string): Promise<void> {
@@ -549,17 +579,32 @@ export default class ObsyncPlugin extends Plugin {
       return;
     }
     if (this.server) {
-      await this.server.close();
+      const srv = this.server;
       this.server = null;
+      await srv.close();
+      this.serverError = "";
+      this.connectionStatus = "not_found";
+      this.updateStatusBar();
       return;
     }
     if (!this.pairing) return;
     try {
       const gate = new SecureGate(this.pairing);
       this.server = await startRawRpcServer((body) => gate.handleBody(body), DEFAULT_PORT);
-      new Notice(`Obsync server listening on :${this.server.port}`);
+      this.serverError = "";
+      this.connectionStatus = "connected";
+      this.updateStatusBar();
+      const urls = this.getServerUrls();
+      new Notice(
+        urls.length > 0
+          ? `Obsync server listening on ${urls[0]}`
+          : `Obsync server listening on :${this.server.port}`
+      );
     } catch (e) {
-      new Notice(`Could not start server: ${e instanceof Error ? e.message : e}`);
+      this.serverError = e instanceof Error ? e.message : String(e);
+      this.connectionStatus = "not_found";
+      this.updateStatusBar();
+      new Notice(`Could not start server: ${this.serverError}`);
     }
   }
 
