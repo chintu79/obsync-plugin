@@ -16,6 +16,7 @@ import { SyncEngine, SyncReport } from "./engine";
 import { VaultAdapter } from "./vault";
 import { manifestToWire, manifestFromWire } from "./protocol";
 import { Scope, allows, everythingScope } from "./scope";
+import { snapshotContent } from "./versioning";
 
 const CHUNK_SIZE = 65536;
 
@@ -336,6 +337,7 @@ export class SyncServer {
     const data = concatBytes(pend.chunks);
     this.pending.delete(msg.request_id);
     const hash = pend.expected ?? contentHash(data);
+    await snapshotIfOverwriting(this.vault, pend.dest, data);
     await this.vault.write(pend.dest, data);
     if (pend.dest !== pend.originalDest) {
       await this.engine.recordRemoteFile(pend.dest, hash, data.length, pend.modified_at);
@@ -396,6 +398,7 @@ async function pullFileTo(
   if (!bytesEq(actual, remote.content_hash)) {
     // hash mismatch after pull — matches Rust's warn-only behavior
   }
+  await snapshotIfOverwriting(engine.vaultAdapter(), dest, data);
   await engine.vaultAdapter().write(dest, data);
   return total;
 }
@@ -447,6 +450,22 @@ async function sendFileData(
 function ack(ok: boolean, error?: string, landedPath?: string): ProtocolMessage {
   const payload: OperationAckPayload = { ok, error, landed_path: landedPath };
   return newMessage("operation_ack", 0, payload);
+}
+
+/** Preserve existing file bytes in `.obsync/versions/` before overwriting with different content. */
+async function snapshotIfOverwriting(
+  vault: VaultAdapter,
+  path: string,
+  nextData: Uint8Array
+): Promise<void> {
+  try {
+    if (!(await vault.exists(path)) || !(await vault.isFile(path))) return;
+    const prev = await vault.readBinary(path);
+    if (bytesEq(prev, nextData)) return;
+    await snapshotContent(vault, path, prev, prev.length);
+  } catch (e) {
+    console.warn(`obsync: snapshot failed for ${path}: ${e instanceof Error ? e.message : e}`);
+  }
 }
 
 // ---- byte helpers ----

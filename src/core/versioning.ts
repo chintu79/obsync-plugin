@@ -95,8 +95,11 @@ export async function listAllSnapshots(vault: VaultAdapter): Promise<SnapshotInf
   const all = await vault.listFiles();
   const out: SnapshotInfo[] = [];
   for (const p of all.filter((x) => x.startsWith(root))) {
-    const rel = p.slice(0, root.length - 1);
-    const name = p.split("/").pop() ?? "";
+    const inside = p.slice(root.length);
+    const slash = inside.lastIndexOf("/");
+    if (slash <= 0) continue;
+    const rel = inside.slice(0, slash);
+    const name = inside.slice(slash + 1);
     const stamp = stampOf(name);
     if (Number.isNaN(stamp)) continue;
     const s = await vault.stat(p);

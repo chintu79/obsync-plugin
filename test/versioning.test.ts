@@ -59,6 +59,7 @@ describe("versioning", () => {
 
     const all = await listAllSnapshots(vault);
     expect(all.length).toBe(2);
+    expect(all.map((s) => s.relative_path).sort()).toEqual(["a.md", "b/c.md"]);
     for (let i = 1; i < all.length; i++) {
       expect(all[i - 1].timestamp).toBeGreaterThanOrEqual(all[i].timestamp);
     }

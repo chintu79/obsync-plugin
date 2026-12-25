@@ -6,6 +6,7 @@ import { NodeVaultAdapter } from "../src/core/node-adapter";
 import { Store } from "../src/core/store";
 import { SyncEngine, hexOf } from "../src/core/engine";
 import { SyncServer, runClientSession } from "../src/core/session";
+import { listSnapshots } from "../src/core/versioning";
 import { HttpClientTransport, startRpcServer, RPC_PATH, HttpServerHandle, pingMessage } from "../src/core/transport";
 
 interface Vault {
@@ -260,5 +261,28 @@ describe("desktop sync round-trip", () => {
     expect(fs.existsSync(path.join(client.root, "notes/ideas.md"))).toBe(false);
     expect(report.pulled_files).toBe(1);
     await failingSrv.close();
+  });
+
+  it("snapshots previous file content before overwriting during sync", async () => {
+    const client = await makeVault("client", {});
+    await runClientSession(client.engine, await clientTransport());
+
+    // Server updates notes/ideas.md → client overwrites its old copy on pull.
+    fs.writeFileSync(path.join(serverVault.root, "notes/ideas.md"), "server v2");
+    await serverVault.engine.refreshIndex(true);
+    await runClientSession(client.engine, await clientTransport());
+
+    const clientSnaps = await listSnapshots(client.adapter, "notes/ideas.md");
+    expect(clientSnaps.length).toBe(1);
+    expect(clientSnaps[0].relative_path).toBe("notes/ideas.md");
+
+    // Client updates notes/ideas.md → server overwrites its copy on push.
+    fs.writeFileSync(path.join(client.root, "notes/ideas.md"), "client v3");
+    await client.engine.refreshIndex(false);
+    await runClientSession(client.engine, await clientTransport());
+
+    const serverSnaps = await listSnapshots(serverVault.adapter, "notes/ideas.md");
+    expect(serverSnaps.length).toBe(1);
+    expect(serverSnaps[0].relative_path).toBe("notes/ideas.md");
   });
 });
